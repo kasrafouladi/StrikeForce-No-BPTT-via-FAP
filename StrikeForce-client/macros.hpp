@@ -15,7 +15,7 @@
 
 //#define AUTOMATIC
 
-//#define HIGHLY_OPTIMIZED
+#define HIGHLY_OPTIMIZED
 
 #define SLOWMOTION
 
