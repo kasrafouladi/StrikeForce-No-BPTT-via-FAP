@@ -392,70 +392,47 @@ struct PlayerPolicyNetImpl : torch::nn::Module {
         //cls_out     = out.index({I::Slice(), 0});
         //auto value  = value_head->forward(cls_out);
 
-        return {pred, logits/*, value*/};
-    }
-
-    // ====================================================================
-    //  PPO helpers.  These add NO parameters / submodules, so the model.pt
-    //  produced by bot-bc-fap (3,382,220 params) loads into this class
-    //  byte-for-byte unchanged.
-    // ====================================================================
-
-    // Per-frame token  [B, afc_d_out2 + C + N_ACTIONS]  (= x_cat of forward()).
-    // AFC output is detached in the original forward(), so this is exactly the
-    // part of the computation that PPO never needs gradients for -> it is
-    // computed once during the rollout and cached.
-    torch::Tensor encode_token(torch::Tensor x, torch::Tensor prev_action) {
-        namespace I = torch::indexing;
-        auto afc_out = afc->forward(x);                         // [B, 1, afc_d_out2]
-        auto A_vec   = afc_out.squeeze(1);                      // [B, afc_d_out2]
-        auto B_vec   = x.index({I::Slice(), I::Slice(),
-                                FIXED_ROW, FIXED_COL}).clone(); // [B, C]
-        auto C_vec   = torch::one_hot(prev_action, N_ACTIONS).to(A_vec.dtype());
-        return torch::cat({A_vec.detach(), B_vec, C_vec}, 1);
-    }
-
-    // Policy head on an explicit window of cached tokens [B, L, token_dim], L <= WINDOW_SIZE.
-    // Mathematically identical to the tail of forward() (proj_in -> proj_norm -> CLS + pos_embed
-    // -> tf_policy -> policy_head).  Returns {logits [B, N_ACTIONS], cls_feature [B, d_model]}.
-    std::pair<torch::Tensor, torch::Tensor> forward_window(torch::Tensor tokens) {
-        namespace I = torch::indexing;
-        auto B      = tokens.size(0);
-        auto L_hist = tokens.size(1);
-        auto frames = proj_norm->forward(proj_in->forward(tokens));   // [B, L, d_model]
-        auto cls    = cls_token.expand({B, 1, d_model});
-        auto seq    = torch::cat({cls, frames}, 1);                   // [B, 1+L, d_model]
-        seq = seq + pos_embed.index({I::Slice(), I::Slice(0, L_hist + 1)});
-        auto out     = tf_policy->forward_self(seq);
-        auto cls_out = out.index({I::Slice(), 0});                    // [B, d_model]
-        return {policy_head->forward(cls_out), cls_out};
+        return {pred, logits, A_vec, cls_out/*, value*/};
     }
 };
 TORCH_MODULE(PlayerPolicyNet);
 
 // ----------------------------------------------------------------------
 //  Critic for PPO.  Kept OUTSIDE PlayerPolicyNet on purpose: the bc-fap
-//  checkpoint has no value head, and a separate module means the pretrained
-//  weights are loaded strictly and the critic is the only new thing to learn.
-//  It reads the (detached) CLS feature, so the critic never perturbs the
-//  pretrained backbone.
+//  checkpoint has no value head
 // ----------------------------------------------------------------------
 struct ValueNetImpl : torch::nn::Module {
-    torch::nn::LayerNorm norm{nullptr};
-    torch::nn::Linear fc1{nullptr}, fc2{nullptr};
+    std::vector<torch::nn::LayerNorm> norm;
+    std::vector<torch::nn::Linear> proj;
 
-    ValueNetImpl(int64_t in_dim = PlayerPolicyNetImpl::d_model, int64_t hidden = 256) {
-        norm = register_module("norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({in_dim})));
-        fc1  = register_module("fc1", torch::nn::Linear(in_dim, hidden));
-        fc2  = register_module("fc2", torch::nn::Linear(hidden, 1));
-        torch::NoGradGuard ng;
-        fc2->weight.mul_(0.01);      // start with V ~ 0
-        fc2->bias.zero_();
+    ValueNetImpl(int64_t in_bb = 256, int64_t in_agg = 300, int64_t pred_heads = 31) {
+        for (int i = 0; i < pred_heads; ++i) {
+            norm.push_back(
+                register_module("norm_" + std::to_string(i), torch::nn::LayerNorm(torch::nn::LayerNormOptions({in_bb})))
+            );
+            proj.push_back(
+                register_module("proj_" + std::to_string(i), torch::nn::Linear(in_bb, 1))
+            );
+        }
+        norm.push_back(
+            register_module("norm_" + std::to_string(i), torch::nn::LayerNorm(torch::nn::LayerNormOptions({in_agg})))
+        );
+        proj.push_back(
+            register_module("proj_" + std::to_string(i), torch::nn::Linear(in_agg, 1))
+        );
     }
 
-    torch::Tensor forward(torch::Tensor feat) {          // [B, in_dim] -> [B]
-        auto h = torch::relu(fc1->forward(norm->forward(feat)));
-        return fc2->forward(h).squeeze(-1);
+    std::vector<torch::Tensor> forward(torch::Tensor x, torch::Tensor y) {  // A_vec, cls_out
+        int sz = norm.size();
+        std::vector<torch::Tensor> out;
+        for (int i = 0; i + 1 < sz; ++i)
+            out.push_back(
+                proj[i]->forward(norm[i]->forward(x))
+            );
+        out.push_back(
+            proj.back()->forward(norm.back()->forward(y));
+        );
+        return out;
     }
 };
 TORCH_MODULE(ValueNet);
