@@ -120,7 +120,8 @@ public:
             if (std::filesystem::exists(model_dir_)) {
                 if (std::filesystem::exists(model_dir_ + "/model.pt"))
                     torch::load(model_, model_dir_ + "/model.pt");
-                    torch::load(value_, model_dir_ + "/value.pt")
+                if (std::filesystem::exists(model_dir_ + "/value.pt"))
+                    torch::load(value_, model_dir_ + "/value.pt");
                  log_file_.open(model_dir_ + "/agent_log.log", std::ios::app);
             } else {
                 std::filesystem::create_directories(model_dir_);
@@ -131,6 +132,14 @@ public:
         model_->to(torch::kCPU);
         value_->to(torch::kCPU);
 
+        std::vector<torch::Tensor> params;
+        for (auto& p : model_->parameters()) params.push_back(p);
+        for (auto& p : value_->parameters()) params.push_back(p);
+        optimizer_ = std::make_unique<torch::optim::AdamW>(
+        params, torch::optim::AdamWOptions(1e-3).weight_decay(1e-4));
+        
+        if (!model_dir_.empty() && std::filesystem::exists(model_dir_ + "/optimizer.pt"))
+            torch::load(optimizer_, model_dir_ + "/optimizer.pt");
         
         log("=========\nAgent parameters: " + std::to_string(param_count()));
         
@@ -139,12 +148,12 @@ public:
         log("Model path     : " + model_dir_ + "/model.pt");
         log("Dataset dir    : " + dataset_dir_);
         log("Next episode   : " + std::to_string(episode_count_));
-
+        
         // always eval – no training gradients needed
         auto dummy = torch::zeros({1, num_channels_, grid_size_, grid_size_});
         model_->forward(dummy, prev_action_);
         model_->reset_memory();
-
+        
         freq_ = torch::zeros({num_actions_});
     }
 
@@ -210,7 +219,7 @@ public:
 
         freq_[action] += 1;
 
-        if (training) {
+        if (training_) {
             episode_rewards_.push_back(0); // RewardShaping is needed
             episode_actions_.push_back(action);
             // When the buffer fills up to T_, a full episode is complete
@@ -233,16 +242,93 @@ public:
 
 private:
     void train() {
-        //remains        
+        std::vector<double> rets(T);
+        double R = 0, sum = 0, pw = 1;
+        for (int64_t t = T - 1; t >= 0; --t) {
+            R = episode_rewards_[t] + gamma_ * R;
+            rets[t] = R;
+        }
+
+        for (int64_t t = 0; t < model->PRED_HEADS; ++t)
+            sum += pw, pw *= gamma_fap_;
+
+        double m = 0, v = 0;
+        for (double x : rets) m += x;
+        m /= T;
+        for (double x : rets) v += (x - m) * (x - m);
+        double s = std::sqrt(v / std::max<int64_t>(1, T - 1)) + 1e-8;
+
+        model_->reset_memory();
+        optimizer_->zero_grad();
+
+        prev_action = torch::tensor({5}, torch::kLong);
+        double total_loss = 0.0;
+
+        for (int64_t t = 0; t < T - model->PRED_HEADS; ++t) {
+            auto out       = model_->forward(episode_states_[t], prev_action);
+            auto logits    = out[1];
+            auto log_probs = torch::log_softmax(logits, -1);
+            auto logp_a    = log_probs[0][episode_actions_[t]];
+
+            auto values = value_->forward(out[2], out[3]);
+            auto V      = values.back().view({});          // scalar value
+
+            auto ret = torch::tensor((rets[t] - m) / s, torch::kFloat32);
+            auto adv = ret - V.detach();
+
+            auto policy_loss = -logp_a * adv;
+            auto value_loss  = (V - ret).pow(2);
+
+            if (t < T - 2 * model->PRED_HEADS)
+                for (int64_t i = 0; i < model->PRED_HEADS; ++i) {
+                    int64_t ti = t + i;
+                    double w = std::pow(gamma_fap_, (double)i) / sum;
+
+                    auto logits_i = pred[0][i].unsqueeze(0);        // [1, N_ACTIONS]
+                    auto logp_i   = torch::log_softmax(logits_i, -1)[0][episode_actions_[ti]];
+
+                    auto Vi    = values[i].view({});
+                    auto ret_i = torch::tensor((rets[ti] - m) / s, torch::kFloat32);
+                    auto adv_i = ret_i - Vi.detach();
+
+                    policy_loss = policy_loss + (float)w * (-logp_i * adv_i);
+                    value_loss  = value_loss  + (float)w * (Vi - ret_i).pow(2);
+                }
+
+            
+            auto loss = policy_loss + 0.5 * value_loss;
+
+            loss.backward();
+            total_loss += loss.item<double>()
+            
+            prev_action = torch::tensor({episode_actions_[t]}, torch::kLong);
+        }
+
+        for (auto& pg : optimizer_->param_groups())
+            for (auto& p : pg.params())
+                if (p.grad().defined()) p.grad().mul_(1.0 / T);
+        optimizer_->step();
+
+        // save checkpoint
+        try {
+            torch::save(model_,     model_dir_ + "/model.pt");
+            torch::save(value_,     model_dir_ + "/value.pt");
+            torch::save(optimizer_, model_dir_ + "/optimizer.pt");
+        } catch (...) {}
+        
+        log("Episode " + std::to_string(episode_count_) +
+            " | T=" + std::to_string(T) +
+            " | avg_loss=" + std::to_string(total_loss / T));
 
         log("Episode metadata:\nfrequency:");
-        log(freq_ / states_tensor.size(1));
+        log(freq_ / T);
         freq_ = torch::zeros({num_actions_});
-        // Clean up
+
+        episode_count_++;
         episode_states_.clear();
         episode_actions_.clear();
         episode_rewards_.clear();
-        model_->reset_memory();   // reset sliding window for next episode
+        model_->reset_memory();
         std::cout << "Episode passed!" << std::endl;
     }
 
@@ -279,11 +365,14 @@ private:
     int failures[3] = {}, overalls_failures = 0, total_actions = 0;
     int success[3] = {}, overalls_success = 0;
 
-    double gamma_ = 0.9;
+    double gamma_ = 0.9, gamma_fap_ = 0.9;
 
     std::string model_dir_, dataset_dir_;
+
     PlayerPolicyNet model_{nullptr};
     ValueNet value_{nullptr};
+    std::unique_ptr<torch::optim::AdamW> optimizer_{nullptr};
+
 
     torch::Tensor prev_action_, freq_;
     std::vector<torch::Tensor> episode_states_;   // raw observations [1,C,H,W] each step
