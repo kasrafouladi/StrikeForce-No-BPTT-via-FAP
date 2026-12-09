@@ -24,13 +24,6 @@ SOFTWARE.
 */
 #include "../../gameplay.hpp"
 
-// Build with -DPPO_EVAL to run the (PPO-finetuned) policy greedily without learning.
-#if defined(PPO_EVAL)
-static constexpr bool kPPOTraining = false;
-#else
-static constexpr bool kPPOTraining = true;
-#endif
-
 namespace Environment::Field{
 	// 8, 15, [20, 21, 22, 23]
 	std::vector<float> describe(const node &cell, const Environment::Character::Human &player){
@@ -171,8 +164,6 @@ namespace Environment::Field{
 					else
 						obs.push_back(ch[k][i * 31 + j]);
 
-		// reward signal for PPO (kills / hp deltas are turned into a reward inside Agent::observe)
-		player.agent->observe((float)player.get_kills(), (float)player.get_Hp());
 		char res = action[player.agent->predict(obs)];
 		if (T_ALIVE < 4)
 			return 'm';
@@ -181,7 +172,7 @@ namespace Environment::Field{
 
 	void gameplay::prepare(Environment::Character::Human& player){
 		action = "+xeawsd";
-		player.agent = new Agent(/*training=*/kPPOTraining);
+		player.agent = new Agent(/*data_gathering=*/false, /*inference=*/true);
 		player.set_agent_active();
 	}
 
