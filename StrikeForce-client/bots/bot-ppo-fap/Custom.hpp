@@ -172,7 +172,7 @@ namespace Environment::Field{
 
 	void gameplay::prepare(Environment::Character::Human& player){
 		action = "+xeawsd";
-		player.agent = new Agent(/*data_gathering=*/false, /*inference=*/true);
+		player.agent = new Agent(/*training=*/true,/*T=*/1024);
 		player.set_agent_active();
 	}
 
