@@ -39,6 +39,7 @@ SOFTWARE.
 #include <set>
 #include <map>
 #include <chrono>
+#include <deque>
 
 namespace fs = std::filesystem;
 
@@ -415,10 +416,10 @@ struct ValueNetImpl : torch::nn::Module {
             );
         }
         norm.push_back(
-            register_module("norm_" + std::to_string(i), torch::nn::LayerNorm(torch::nn::LayerNormOptions({in_agg})))
+            register_module("norm_" + std::to_string(pred_heads), torch::nn::LayerNorm(torch::nn::LayerNormOptions({in_agg})))
         );
         proj.push_back(
-            register_module("proj_" + std::to_string(i), torch::nn::Linear(in_agg, 1))
+            register_module("proj_" + std::to_string(pred_heads), torch::nn::Linear(in_agg, 1))
         );
     }
 
@@ -430,7 +431,7 @@ struct ValueNetImpl : torch::nn::Module {
                 proj[i]->forward(norm[i]->forward(x))
             );
         out.push_back(
-            proj.back()->forward(norm.back()->forward(y));
+            proj.back()->forward(norm.back()->forward(y))
         );
         return out;
     }

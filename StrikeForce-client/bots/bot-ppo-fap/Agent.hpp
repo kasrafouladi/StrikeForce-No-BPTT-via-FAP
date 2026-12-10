@@ -157,8 +157,7 @@ public:
         model_->reset_memory();
         
         freq_ = torch::zeros({num_actions_});
-        auto ar = torch::arange(31).to(torch::kFloat32);
-        manh_ = (ar.view({-1, 1}) - 15).abs() + (ar.view({1, -1}) - 15).abs();
+        
     }
 
     ~Agent() {
@@ -206,8 +205,11 @@ public:
                 ++success[success_type], ++overalls_success;
             ++total_actions;
             
-            prev_state_ = state.clone(); have_prev_ = true;
-            prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
+            prev_state_ = state.clone(); 
+            have_prev_ = true;
+            prev_fail_ = failure_type; 
+            prev_succ_ = success_type; 
+            prev_pick_ = action;
 
             return action;
         }
@@ -251,14 +253,16 @@ public:
 
 private:
     void train() {
-        std::vector<double> rets(T);
+        const int64_t T = T_;
+        const int64_t PRED_HEADS = PlayerPolicyNetImpl::PRED_HEADS;
+
         double R = 0, sum = 0, pw = 1;
-        for (int64_t t = T - 1; t >= 0; --t) {
+        for (int64_t t = T_ - 1; t >= 0; --t) {
             R = episode_rewards_[t] + gamma_ * R;
             rets[t] = R;
         }
 
-        for (int64_t t = 0; t < model->PRED_HEADS; ++t)
+        for (int64_t t = 0; t < PRED_HEADS; ++t)
             sum += pw, pw *= gamma_fap_;
 
         double m = 0, v = 0;
@@ -273,7 +277,7 @@ private:
         prev_action = torch::tensor({5}, torch::kLong);
         double total_loss = 0.0;
 
-        for (int64_t t = 0; t < T - model->PRED_HEADS; ++t) {
+        for (int64_t t = 0; t < T_ - PRED_HEADS; ++t) {
             auto out       = model_->forward(episode_states_[t], prev_action);
             auto logits    = out[1];
             auto log_probs = torch::log_softmax(logits, -1);
@@ -288,12 +292,12 @@ private:
             auto policy_loss = -logp_a * adv;
             auto value_loss  = (V - ret).pow(2);
 
-            if (t < T - 2 * model->PRED_HEADS)
-                for (int64_t i = 0; i < model->PRED_HEADS; ++i) {
+            if (t < T - 2 * PRED_HEADS)
+                for (int64_t i = 0; i < PRED_HEADS; ++i) {
                     int64_t ti = t + i;
                     double w = std::pow(gamma_fap_, (double)i) / sum;
 
-                    auto logits_i = pred[0][i].unsqueeze(0);        // [1, N_ACTIONS]
+                    auto logits_i = out[0][0][i].unsqueeze(0);        // [1, N_ACTIONS]
                     auto logp_i   = torch::log_softmax(logits_i, -1)[0][episode_actions_[ti]];
 
                     auto Vi    = values[i].view({});
@@ -346,8 +350,6 @@ private:
                        W_APPROACH = 0.5f, W_AIM = 0.3f,
                        W_SHOT_OK = 0.05f, W_SHOT_BAD = -0.05f,
                        R_VIEW = 15.f, R_FIRE = 8.f;
-    static constexpr float W_FAIL[3] = {-0.05f, -0.2f, -0.1f};   // wall, adjacent, flank
-    static constexpr float W_SUCC[3] = { 0.00f,  0.2f,  0.1f};
 
     static constexpr float W_FAIL[3] = {-0.05f, -0.2f, -0.1f};   // wall, adjacent, flank
     static constexpr float W_SUCC[3] = { 0.00f,  0.2f,  0.1f};
@@ -375,10 +377,12 @@ private:
         }
     }
     return 0.f;
+    }
 
     float shaped_reward(const torch::Tensor& s0, const torch::Tensor& s1) {
     float hp0 = cell(s0, 18, 15, 15), hp1 = cell(s1, 18, 15, 15);
-    if (hp0 <= 0) return 0.f;                                // dead / respawning
+    if (hp0 <= 0) return 0.f;  
+    // dead / respawning
     float r = 0.f;
     r += W_KILL * std::max(0.f, (cell(s1, 11, 15, 15) - cell(s0, 11, 15, 15)) * 20.f);
     r += W_HP * std::clamp(hp1 - hp0, -0.5f, 0.5f);
@@ -390,9 +394,9 @@ private:
     if (prev_pick_ == 1) r += a0 ? W_SHOT_OK : W_SHOT_BAD;   // action 'x'
     if (prev_fail_ >= 0) r += W_FAIL[prev_fail_];
     if (prev_succ_ >= 0) r += W_SUCC[prev_succ_];
-    return std::clamp(r, -2.f, 2.f);
+        return std::clamp(r, -2.f, 2.f);
     }
-}
+
     
     // ---------------------------------------------------------------
     //  logging helper
