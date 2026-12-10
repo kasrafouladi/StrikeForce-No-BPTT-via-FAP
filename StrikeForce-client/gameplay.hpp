@@ -1195,6 +1195,7 @@ namespace Environment::Field{
 							printThread.join();
 						printer.print("Time's up\nYou Lost :(\npress space button to continue\n");
 						while(getch() != ' ');
+						#endif
 						return true;
 					}
 					else{
@@ -1218,6 +1219,7 @@ namespace Environment::Field{
 								hum[ind].level_timer_up();
 						}
 						while(getch() != ' ');
+						#endif
 						return true;
 					}
 				}
@@ -1244,7 +1246,9 @@ namespace Environment::Field{
 					if(hum[ind].get_level_solo() == level)
 						hum[ind].level_solo_up();
 				}
+				#if !defined(AUTOMATIC)
 				while(getch() != ' ');
+				#endif
 				return true;
 			}
 			if(level * 10 <= teams_kills && rivals_are_dead() && mode == "Squad"){
@@ -1594,7 +1598,7 @@ namespace Environment::Field{
 						#if !defined(AUTOMATIC)
 						level = getch() - '0';
 						#else
-						level = 9;
+						level = 1;
 						#endif
 						if(Environment::Character::me.get_level_solo() < level && level <= L && level > 0){
 							std::cout << "you can't choose this level" << std::endl;

@@ -111,7 +111,9 @@ public:
           model_dir_(model_dir)
     {
         prev_action_ = torch::tensor({5}, torch::kLong);
-        
+        auto ar = torch::arange(31, torch::kFloat32);
+        manh_ = (ar.view({-1, 1}) - 15).abs()
+              + (ar.view({1, -1}) - 15).abs();
         // 1. Load model
         model_ = PlayerPolicyNet();
         value_ = ValueNet();
@@ -155,6 +157,8 @@ public:
         model_->reset_memory();
         
         freq_ = torch::zeros({num_actions_});
+        auto ar = torch::arange(31).to(torch::kFloat32);
+        manh_ = (ar.view({-1, 1}) - 15).abs() + (ar.view({1, -1}) - 15).abs();
     }
 
     ~Agent() {
@@ -179,6 +183,8 @@ public:
     // ---------------------------------------------------------------
     int predict(const std::vector<float>& obs) {
         auto state = torch::tensor(obs, torch::kFloat32).view({1, num_channels_, grid_size_, grid_size_});
+        if (training_ && have_prev_ && !episode_rewards_.empty())
+        episode_rewards_.back() = shaped_reward(prev_state_, state);   
 
         // Store state for episode saving (if data gathering is on)
         if (training_)
@@ -199,6 +205,9 @@ public:
             if (success_type != -1)
                 ++success[success_type], ++overalls_success;
             ++total_actions;
+            
+            prev_state_ = state.clone(); have_prev_ = true;
+            prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
 
             return action;
         }
@@ -324,6 +333,7 @@ private:
         log(freq_ / T);
         freq_ = torch::zeros({num_actions_});
 
+        have_prev_ = false;
         episode_count_++;
         episode_states_.clear();
         episode_actions_.clear();
@@ -331,7 +341,59 @@ private:
         model_->reset_memory();
         std::cout << "Episode passed!" << std::endl;
     }
+    // ---------- reward shaping ----------
+    static constexpr float W_KILL = 1.0f, W_DEATH = -1.0f, W_HP = 1.0f,
+                       W_APPROACH = 0.5f, W_AIM = 0.3f,
+                       W_SHOT_OK = 0.05f, W_SHOT_BAD = -0.05f,
+                       R_VIEW = 15.f, R_FIRE = 8.f;
+    static constexpr float W_FAIL[3] = {-0.05f, -0.2f, -0.1f};   // wall, adjacent, flank
+    static constexpr float W_SUCC[3] = { 0.00f,  0.2f,  0.1f};
 
+    static constexpr float W_FAIL[3] = {-0.05f, -0.2f, -0.1f};   // wall, adjacent, flank
+    static constexpr float W_SUCC[3] = { 0.00f,  0.2f,  0.1f};
+
+    torch::Tensor manh_, prev_state_;
+    bool have_prev_ = false;
+    int prev_fail_ = -1, prev_succ_ = -1, prev_pick_ = 0;
+
+    float cell(const torch::Tensor& s, int c, int i, int j) { return s[0][c][i][j].item<float>(); }
+
+    float nearest_target(const torch::Tensor& s) {              // ch8 = enemy, ch10 = zombie
+    auto m = (s[0][8] + s[0][10]) > 0.5;
+    if (!m.any().item<bool>()) return R_VIEW;
+    return std::min(R_VIEW, manh_.masked_select(m).min().item<float>());
+    }
+
+    float aimed(const torch::Tensor& s) {                       // facing an enemy in line of fire
+    static const int dx[4] = {1, 0, -1, 0}, dy[4] = {0, 1, 0, -1};   // same as bc_inference
+    for (int d = 0; d < 4; ++d) {
+        if (cell(s, 20 + d, 15, 15) == 0) continue;
+        for (int k = 1; k <= (int)R_FIRE; ++k) {
+            int i = 15 + k * dx[d], j = 15 + k * dy[d];
+            if (i < 0 || j < 0 || i > 30 || j > 30 || cell(s, 2, i, j) > 0.5f) break;
+            if (cell(s, 8, i, j) > 0.5f || cell(s, 10, i, j) > 0.5f) return 1.f;
+        }
+    }
+    return 0.f;
+
+    float shaped_reward(const torch::Tensor& s0, const torch::Tensor& s1) {
+    float hp0 = cell(s0, 18, 15, 15), hp1 = cell(s1, 18, 15, 15);
+    if (hp0 <= 0) return 0.f;                                // dead / respawning
+    float r = 0.f;
+    r += W_KILL * std::max(0.f, (cell(s1, 11, 15, 15) - cell(s0, 11, 15, 15)) * 20.f);
+    r += W_HP * std::clamp(hp1 - hp0, -0.5f, 0.5f);
+    if (hp1 <= 0) r += W_DEATH;
+    float g = (float)gamma_;
+    r += W_APPROACH * (g * (-nearest_target(s1) / R_VIEW) - (-nearest_target(s0) / R_VIEW));
+    float a0 = aimed(s0), a1 = aimed(s1);
+    r += W_AIM * (g * a1 - a0);
+    if (prev_pick_ == 1) r += a0 ? W_SHOT_OK : W_SHOT_BAD;   // action 'x'
+    if (prev_fail_ >= 0) r += W_FAIL[prev_fail_];
+    if (prev_succ_ >= 0) r += W_SUCC[prev_succ_];
+    return std::clamp(r, -2.f, 2.f);
+    }
+}
+    
     // ---------------------------------------------------------------
     //  logging helper
     // ---------------------------------------------------------------
