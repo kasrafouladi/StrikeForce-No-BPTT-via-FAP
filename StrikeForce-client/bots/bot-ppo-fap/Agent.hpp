@@ -31,7 +31,8 @@ SOFTWARE.
 const std::string bot_code = "bot-ppo-fap", backup_path = "bots/bot-ppo-fap/backup";
 
 // MASK1:
-std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state) { //+xeawsd
+std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state,
+                                        float* mask_out = nullptr, bool* forced_out = nullptr) { //+xeawsd
     auto d = state.sizes();
     auto logits_clone = logits.clone().detach();
     auto probs = torch::softmax(logits_clone, -1);
@@ -88,8 +89,10 @@ std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state
         auto w = state[0][20 + i][d[2] / 2][d[3] / 2].item<double>();
         for (int j = 0; j < 3; ++j)
             if (state[0][8 + j][d[2] / 2 + dx1[i]][d[3] / 2 + dy1[i]].item<double>() != 0) {
-                if (w != 0)
+                if (w != 0) {
+                    if (forced_out) *forced_out = true;   // forced shot, no sampling
                     return {1, failure_type, success_type};
+                }
                 c = 1;
             }
     }
@@ -97,6 +100,11 @@ std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state
     for (int i = 0; i < 4; ++i)
         if (state[0][15][d[2] / 2 + dx2[i]][d[3] / 2 + dy2[i]].item<double>() == 0)
                 probs[0][3 + i] *= 0;
+    if (mask_out) {                                // the same mask as above, as 0/1 weights
+        mask_out[0] = 0.f; mask_out[1] = 0.f; mask_out[2] = (float)c;
+        for (int i = 0; i < 4; ++i)
+            mask_out[3 + i] = (state[0][15][d[2] / 2 + dx2[i]][d[3] / 2 + dy2[i]].item<double>() == 0) ? 0.f : 1.f;
+    }
     probs = probs / probs.sum();
     return {probs.argmax().item<int>(), failure_type, success_type};
 }
@@ -141,12 +149,15 @@ public:
         params, torch::optim::AdamWOptions(1e-3).weight_decay(1e-4));
         
         if (!model_dir_.empty() && std::filesystem::exists(model_dir_ + "/optimizer.pt"))
-            torch::load(optimizer_, model_dir_ + "/optimizer.pt");
+            torch::load(*optimizer_, model_dir_ + "/optimizer.pt");
         
         log("=========\nAgent parameters: " + std::to_string(param_count()));
         
         log("Training       : " + std::to_string(training_));
         log("T              : " + std::to_string(T_));
+        log("PPO            : epochs=" + std::to_string(ppo_epochs_) + " clip=" + std::to_string(clip_eps_) +
+            " gae_lambda=" + std::to_string(lambda_) + " ent_coef=" + std::to_string(ent_coef_) +
+            " max_grad_norm=" + std::to_string(max_grad_norm_));
         log("Model path     : " + model_dir_ + "/model.pt");
         log("Dataset dir    : " + dataset_dir_);
         log("Next episode   : " + std::to_string(episode_count_));
@@ -157,7 +168,6 @@ public:
         model_->reset_memory();
         
         freq_ = torch::zeros({num_actions_});
-        
     }
 
     ~Agent() {
@@ -182,39 +192,53 @@ public:
     // ---------------------------------------------------------------
     int predict(const std::vector<float>& obs) {
         auto state = torch::tensor(obs, torch::kFloat32).view({1, num_channels_, grid_size_, grid_size_});
-        if (training_ && have_prev_ && !episode_rewards_.empty())
-        episode_rewards_.back() = shaped_reward(prev_state_, state);   
+        if (training_ && have_prev_ && !episode_rewards_.empty()) {
+            episode_rewards_.back() = shaped_reward(prev_state_, state);
+            episode_dones_.back() = (cell(state, 18, 15, 15) <= 0);      // player died on this transition
+        }
 
-        // Store state for episode saving (if data gathering is on)
+        // Store state for the rollout
         if (training_)
             episode_states_.push_back(state.clone());
 
-        // After warm‑up, behaviour depends on inference_mode_
         {
-            // Model decides
             torch::NoGradGuard no_grad;
             auto out = model_->forward(state, prev_action_);
             auto logits = out[1];                     // [1, num_actions_]
-            auto probs = torch::softmax(logits, 1);
-            
-            auto [action, failure_type, success_type] = bc_inference(logits, state);
 
-            if (failure_type != -1) 
+            float mk[7] = {1, 1, 1, 1, 1, 1, 1};
+            bool forced = false;
+            auto res = bc_inference(logits, state, mk, &forced);
+            int action = std::get<0>(res), failure_type = std::get<1>(res), success_type = std::get<2>(res);
+
+            if (training_) {
+                float ms = 0;
+                for (int k = 0; k < 7; ++k) ms += mk[k];
+                if (ms == 0) for (int k = 0; k < 7; ++k) mk[k] = 1;       // degenerate mask -> no masking
+                auto mask_t = torch::from_blob(mk, {1, 7}, torch::kFloat32).clone();
+                auto lp = torch::log_softmax(logits.masked_fill(mask_t == 0, -1e9), -1);   // behaviour policy
+                if (!forced)
+                    action = torch::multinomial(lp.exp()[0], 1).item<int>();             // PPO needs a sampled action
+                for (int k = 0; k < 7; ++k) {
+                    last_mask_[k] = mk[k];
+                    last_logp_[k] = lp[0][k].item<float>();
+                }
+                last_forced_ = forced;
+                last_pick_ = action;
+                last_value_ = value_->forward(out[2], out[3]).back().item<float>();
+            }
+
+            if (failure_type != -1)
                 ++failures[failure_type], ++overalls_failures;
             if (success_type != -1)
                 ++success[success_type], ++overalls_success;
             ++total_actions;
-            
-            prev_state_ = state.clone(); 
-            have_prev_ = true;
-            prev_fail_ = failure_type; 
-            prev_succ_ = success_type; 
-            prev_pick_ = action;
+
+            prev_state_ = state.clone(); have_prev_ = true;
+            prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
 
             return action;
         }
-
-        return 0;
     }
 
     // ---------------------------------------------------------------
@@ -232,7 +256,13 @@ public:
 
         if (training_) {
             episode_rewards_.push_back(0); // RewardShaping is needed
+            episode_dones_.push_back(false);
             episode_actions_.push_back(action);
+            episode_logp_.push_back(last_logp_[action]);
+            episode_values_.push_back(last_value_);
+            // forced shots and actions that were not sampled by us (manual control) carry no policy gradient
+            episode_forced_.push_back(last_forced_ || action != last_pick_);
+            episode_masks_.push_back(std::vector<float>(last_mask_, last_mask_ + 7));
             // When the buffer fills up to T_, a full episode is complete
             if (episode_actions_.size() == T_) {
                 train();
@@ -253,88 +283,139 @@ public:
 
 private:
     void train() {
-        const int64_t T = T_;
-        const int64_t PRED_HEADS = PlayerPolicyNetImpl::PRED_HEADS;
+        const int64_t H = PlayerPolicyNetImpl::PRED_HEADS;
+        const int64_t N = (int64_t)T_ - 1;      // last step has no reward yet: used only to bootstrap
 
-        double R = 0, sum = 0, pw = 1;
-        for (int64_t t = T_ - 1; t >= 0; --t) {
-            R = episode_rewards_[t] + gamma_ * R;
-            rets[t] = R;
+        // ---- GAE ----
+        std::vector<double> adv(N), ret(N);
+        double gae = 0;
+        for (int64_t t = N - 1; t >= 0; --t) {
+            double nonterm = episode_dones_[t] ? 0.0 : 1.0;
+            double delta = episode_rewards_[t] + gamma_ * episode_values_[t + 1] * nonterm - episode_values_[t];
+            gae = delta + gamma_ * lambda_ * nonterm * gae;
+            adv[t] = gae;
+            ret[t] = gae + episode_values_[t];
+        }
+        // advantage normalisation over the steps that really carry a policy gradient
+        double am = 0, av = 0; int64_t cnt = 0;
+        for (int64_t t = 0; t < N; ++t) if (!episode_forced_[t]) am += adv[t], ++cnt;
+        if (cnt > 1) {
+            am /= cnt;
+            for (int64_t t = 0; t < N; ++t) if (!episode_forced_[t]) av += (adv[t] - am) * (adv[t] - am);
+            double as = std::sqrt(av / (cnt - 1)) + 1e-8;
+            for (int64_t t = 0; t < N; ++t) adv[t] = (adv[t] - am) / as;
         }
 
-        for (int64_t t = 0; t < PRED_HEADS; ++t)
-            sum += pw, pw *= gamma_fap_;
+        double sum = 0, pw = 1;
+        for (int64_t i = 0; i < H; ++i) sum += pw, pw *= gamma_fap_;
 
-        double m = 0, v = 0;
-        for (double x : rets) m += x;
-        m /= T;
-        for (double x : rets) v += (x - m) * (x - m);
-        double s = std::sqrt(v / std::max<int64_t>(1, T - 1)) + 1e-8;
+        std::vector<torch::Tensor> all_params;
+        for (auto& p : model_->parameters()) all_params.push_back(p);
+        for (auto& p : value_->parameters()) all_params.push_back(p);
 
-        model_->reset_memory();
-        optimizer_->zero_grad();
+        double st_loss = 0, st_pl = 0, st_vl = 0, st_ent = 0, st_kl = 0, st_clip = 0;
+        int epochs_run = 0;
 
-        prev_action = torch::tensor({5}, torch::kLong);
-        double total_loss = 0.0;
+        for (int ep = 0; ep < ppo_epochs_; ++ep) {
+            model_->reset_memory();
+            optimizer_->zero_grad();
+            auto prev_action = torch::tensor({5}, torch::kLong);
 
-        for (int64_t t = 0; t < T_ - PRED_HEADS; ++t) {
-            auto out       = model_->forward(episode_states_[t], prev_action);
-            auto logits    = out[1];
-            auto log_probs = torch::log_softmax(logits, -1);
-            auto logp_a    = log_probs[0][episode_actions_[t]];
+            double e_loss = 0, e_pl = 0, e_vl = 0, e_ent = 0, e_kl = 0, e_clip = 0;
+            int64_t n_pol = 0;
 
-            auto values = value_->forward(out[2], out[3]);
-            auto V      = values.back().view({});          // scalar value
+            for (int64_t t = 0; t < N; ++t) {
+                auto out    = model_->forward(episode_states_[t], prev_action);
+                auto logits = out[1];
 
-            auto ret = torch::tensor((rets[t] - m) / s, torch::kFloat32);
-            auto adv = ret - V.detach();
+                auto values = value_->forward(out[2], out[3]);
+                auto V      = values.back().view({});
+                auto ret_t  = torch::tensor((float)ret[t], torch::kFloat32);
 
-            auto policy_loss = -logp_a * adv;
-            auto value_loss  = (V - ret).pow(2);
+                torch::Tensor policy_loss = torch::zeros({});
+                if (!episode_forced_[t]) {
+                    auto mask_t = torch::tensor(episode_masks_[t], torch::kFloat32).view({1, 7});
+                    auto lp     = torch::log_softmax(logits.masked_fill(mask_t == 0, -1e9), -1);
+                    auto logp_a = lp[0][episode_actions_[t]];
+                    auto ratio  = torch::exp(logp_a - (float)episode_logp_[t]);
+                    float a_t   = (float)adv[t];
+                    auto surr1  = ratio * a_t;
+                    auto surr2  = torch::clamp(ratio, 1.0 - clip_eps_, 1.0 + clip_eps_) * a_t;
+                    auto entropy = -(lp.exp() * lp).sum();
+                    policy_loss = -torch::min(surr1, surr2) - ent_coef_ * entropy;
 
-            if (t < T - 2 * PRED_HEADS)
-                for (int64_t i = 0; i < PRED_HEADS; ++i) {
-                    int64_t ti = t + i;
-                    double w = std::pow(gamma_fap_, (double)i) / sum;
-
-                    auto logits_i = out[0][0][i].unsqueeze(0);        // [1, N_ACTIONS]
-                    auto logp_i   = torch::log_softmax(logits_i, -1)[0][episode_actions_[ti]];
-
-                    auto Vi    = values[i].view({});
-                    auto ret_i = torch::tensor((rets[ti] - m) / s, torch::kFloat32);
-                    auto adv_i = ret_i - Vi.detach();
-
-                    policy_loss = policy_loss + (float)w * (-logp_i * adv_i);
-                    value_loss  = value_loss  + (float)w * (Vi - ret_i).pow(2);
+                    double r = ratio.item<double>();
+                    e_kl   += (r - 1.0) - std::log(std::max(r, 1e-12));
+                    e_clip += (std::abs(r - 1.0) > clip_eps_) ? 1.0 : 0.0;
+                    e_ent  += entropy.item<double>();
+                    e_pl   += policy_loss.item<double>();
+                    ++n_pol;
                 }
 
-            
-            auto loss = policy_loss + 0.5 * value_loss;
+                auto value_loss = (V - ret_t).pow(2);
 
-            loss.backward();
-            total_loss += loss.item<double>()
-            
-            prev_action = torch::tensor({episode_actions_[t]}, torch::kLong);
+                // future-action-prediction heads (auxiliary, same form as before)
+                if (t + H <= N)
+                    for (int64_t i = 0; i < H; ++i) {
+                        int64_t ti = t + i;
+                        double w = std::pow(gamma_fap_, (double)i) / sum;
+
+                        auto Vi    = values[i].view({});
+                        auto ret_i = torch::tensor((float)ret[ti], torch::kFloat32);
+                        value_loss = value_loss + (float)w * (Vi - ret_i).pow(2);
+
+                        if (!episode_forced_[ti]) {
+                            auto logits_i = out[0][0][i].unsqueeze(0);        // [1, N_ACTIONS]
+                            auto logp_i   = torch::log_softmax(logits_i, -1)[0][episode_actions_[ti]];
+                            policy_loss   = policy_loss + (float)w * (-logp_i * (float)adv[ti]);
+                        }
+                    }
+
+                auto loss = policy_loss + vf_coef_ * value_loss;
+                loss.backward();
+                e_loss += loss.item<double>();
+                e_vl   += value_loss.item<double>();
+
+                prev_action = torch::tensor({episode_actions_[t]}, torch::kLong);
+            }
+
+            for (auto& p : all_params)
+                if (p.grad().defined()) p.grad().mul_(1.0 / N);
+            torch::nn::utils::clip_grad_norm_(all_params, max_grad_norm_);
+            optimizer_->step();
+            ++epochs_run;
+
+            double dn = (double)std::max<int64_t>(1, n_pol);
+            st_loss = e_loss / N; st_vl = e_vl / N;
+            st_pl = e_pl / dn; st_ent = e_ent / dn; st_kl = e_kl / dn; st_clip = e_clip / dn;
+            if (st_kl > kl_stop_) break;          // policy already moved far enough from the behaviour policy
         }
-
-        for (auto& pg : optimizer_->param_groups())
-            for (auto& p : pg.params())
-                if (p.grad().defined()) p.grad().mul_(1.0 / T);
-        optimizer_->step();
 
         // save checkpoint
         try {
             torch::save(model_,     model_dir_ + "/model.pt");
             torch::save(value_,     model_dir_ + "/value.pt");
-            torch::save(optimizer_, model_dir_ + "/optimizer.pt");
+            torch::save(*optimizer_, model_dir_ + "/optimizer.pt");
         } catch (...) {}
-        
+
+        double mean_r = 0;
+        for (int64_t t = 0; t < N; ++t) mean_r += episode_rewards_[t];
+        mean_r /= N;
+
         log("Episode " + std::to_string(episode_count_) +
-            " | T=" + std::to_string(T) +
-            " | avg_loss=" + std::to_string(total_loss / T));
+            " | T=" + std::to_string(T_) +
+            " | epochs=" + std::to_string(epochs_run) +
+            " | loss=" + std::to_string(st_loss) +
+            " | policy=" + std::to_string(st_pl) +
+            " | value=" + std::to_string(st_vl) +
+            " | entropy=" + std::to_string(st_ent) +
+            " | kl=" + std::to_string(st_kl) +
+            " | clipfrac=" + std::to_string(st_clip) +
+            " | mean_reward=" + std::to_string(mean_r) +
+            " | forced=" + std::to_string(N - cnt));
 
         log("Episode metadata:\nfrequency:");
-        log(freq_ / T);
+        log(freq_ / T_);
         freq_ = torch::zeros({num_actions_});
 
         have_prev_ = false;
@@ -342,7 +423,13 @@ private:
         episode_states_.clear();
         episode_actions_.clear();
         episode_rewards_.clear();
+        episode_dones_.clear();
+        episode_logp_.clear();
+        episode_values_.clear();
+        episode_forced_.clear();
+        episode_masks_.clear();
         model_->reset_memory();
+        prev_action_ = torch::tensor({5}, torch::kLong);   // same start state as the first step of a rollout
         std::cout << "Episode passed!" << std::endl;
     }
     // ---------- reward shaping ----------
@@ -350,7 +437,6 @@ private:
                        W_APPROACH = 0.5f, W_AIM = 0.3f,
                        W_SHOT_OK = 0.05f, W_SHOT_BAD = -0.05f,
                        R_VIEW = 15.f, R_FIRE = 8.f;
-
     static constexpr float W_FAIL[3] = {-0.05f, -0.2f, -0.1f};   // wall, adjacent, flank
     static constexpr float W_SUCC[3] = { 0.00f,  0.2f,  0.1f};
 
@@ -381,8 +467,7 @@ private:
 
     float shaped_reward(const torch::Tensor& s0, const torch::Tensor& s1) {
     float hp0 = cell(s0, 18, 15, 15), hp1 = cell(s1, 18, 15, 15);
-    if (hp0 <= 0) return 0.f;  
-    // dead / respawning
+    if (hp0 <= 0) return 0.f;                                // dead / respawning
     float r = 0.f;
     r += W_KILL * std::max(0.f, (cell(s1, 11, 15, 15) - cell(s0, 11, 15, 15)) * 20.f);
     r += W_HP * std::clamp(hp1 - hp0, -0.5f, 0.5f);
@@ -394,9 +479,8 @@ private:
     if (prev_pick_ == 1) r += a0 ? W_SHOT_OK : W_SHOT_BAD;   // action 'x'
     if (prev_fail_ >= 0) r += W_FAIL[prev_fail_];
     if (prev_succ_ >= 0) r += W_SUCC[prev_succ_];
-        return std::clamp(r, -2.f, 2.f);
+    return std::clamp(r, -2.f, 2.f);
     }
-
     
     // ---------------------------------------------------------------
     //  logging helper
@@ -432,6 +516,10 @@ private:
     int success[3] = {}, overalls_success = 0;
 
     double gamma_ = 0.9, gamma_fap_ = 0.9;
+    // PPO hyper-parameters
+    double lambda_ = 0.95, clip_eps_ = 0.2, ent_coef_ = 0.01, vf_coef_ = 0.5,
+           max_grad_norm_ = 0.5, kl_stop_ = 0.05;
+    int ppo_epochs_ = 3;
 
     std::string model_dir_, dataset_dir_;
 
@@ -444,6 +532,14 @@ private:
     std::vector<torch::Tensor> episode_states_;   // raw observations [1,C,H,W] each step
     std::vector<double> episode_rewards_;
     std::vector<int> episode_actions_;
+    // PPO rollout data (one entry per step, filled in predict()/update())
+    std::vector<double> episode_logp_, episode_values_;
+    std::vector<char> episode_dones_, episode_forced_;
+    std::vector<std::vector<float>> episode_masks_;
+    float last_mask_[7] = {1, 1, 1, 1, 1, 1, 1}, last_logp_[7] = {};
+    float last_value_ = 0.f;
+    bool last_forced_ = false;
+    int last_pick_ = 0;
 
     int episode_count_ = 0;
     std::ofstream log_file_;
