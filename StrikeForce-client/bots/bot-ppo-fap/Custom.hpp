@@ -188,6 +188,8 @@ namespace Environment::Field{
 		A_STAMINA += hum[ind].get_stamina();
 		A_DAMAGE += hum[ind].get_damage_effect()[0];
 		if (during_battle == false) {
+			if (hum[ind].agent && hum[ind].agent->in_training())
+				hum[ind].agent->end_episode();   // learn from this battle
 			std::ofstream log_file(backup_path + "/agent_log.log", std::ios::app);
 			log_file << "================ METRICS ================\n";
 			log_file << "KILLS = " << KILLS << ", T_ALIVE = " << T_ALIVE << "\n";

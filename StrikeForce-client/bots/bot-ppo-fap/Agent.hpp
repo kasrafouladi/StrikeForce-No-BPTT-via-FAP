@@ -233,6 +233,8 @@ public:
             if (success_type != -1)
                 ++success[success_type], ++overalls_success;
             ++total_actions;
+            if (training_ && total_actions % 100 == 0)
+                log("steps=" + std::to_string(total_actions) + " | rollout " + std::to_string(episode_actions_.size()) + "/" + std::to_string(T_));
 
             prev_state_ = state.clone(); have_prev_ = true;
             prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
@@ -264,8 +266,8 @@ public:
             episode_forced_.push_back(last_forced_ || action != last_pick_);
             episode_masks_.push_back(std::vector<float>(last_mask_, last_mask_ + 7));
             // When the buffer fills up to T_, a full episode is complete
-            if (episode_actions_.size() == T_) {
-                train();
+            if (episode_actions_.size() == (size_t)T_) {
+                train(false);
                 cnt_warm_up_ = 0;
                 warmup_finished_ = false;
             }
@@ -281,17 +283,33 @@ public:
 
     bool in_training() { return training_; }
 
+    // called by the environment when the battle is over: learn from the (shorter) rollout
+    void end_episode() {
+        if (!training_ || episode_actions_.empty()) return;
+        if ((int)episode_actions_.size() >= min_train_steps_)
+            train(true);
+        else {
+            log("Battle ended after " + std::to_string(episode_actions_.size()) + " steps (< " +
+                std::to_string(min_train_steps_) + "): rollout skipped");
+            reset_rollout();
+        }
+    }
+
 private:
-    void train() {
+    void train(bool terminal) {
         const int64_t H = PlayerPolicyNetImpl::PRED_HEADS;
-        const int64_t N = (int64_t)T_ - 1;      // last step has no reward yet: used only to bootstrap
+        const int64_t n = (int64_t)episode_actions_.size();
+        if (terminal) episode_dones_[n - 1] = true;          // the battle is over after the last action
+        // full rollout: last step has no reward yet, it only bootstraps; finished battle: every step counts
+        const int64_t N = terminal ? n : n - 1;
 
         // ---- GAE ----
         std::vector<double> adv(N), ret(N);
         double gae = 0;
         for (int64_t t = N - 1; t >= 0; --t) {
             double nonterm = episode_dones_[t] ? 0.0 : 1.0;
-            double delta = episode_rewards_[t] + gamma_ * episode_values_[t + 1] * nonterm - episode_values_[t];
+            double next_v = (t + 1 < n) ? episode_values_[t + 1] : 0.0;
+            double delta = episode_rewards_[t] + gamma_ * next_v * nonterm - episode_values_[t];
             gae = delta + gamma_ * lambda_ * nonterm * gae;
             adv[t] = gae;
             ret[t] = gae + episode_values_[t];
@@ -403,7 +421,7 @@ private:
         mean_r /= N;
 
         log("Episode " + std::to_string(episode_count_) +
-            " | T=" + std::to_string(T_) +
+            " | steps=" + std::to_string(n) + (terminal ? " (battle end)" : "") +
             " | epochs=" + std::to_string(epochs_run) +
             " | loss=" + std::to_string(st_loss) +
             " | policy=" + std::to_string(st_pl) +
@@ -415,11 +433,17 @@ private:
             " | forced=" + std::to_string(N - cnt));
 
         log("Episode metadata:\nfrequency:");
-        log(freq_ / T_);
+        log(freq_ / (double)n);
         freq_ = torch::zeros({num_actions_});
 
-        have_prev_ = false;
         episode_count_++;
+        reset_rollout();
+        std::cout << "Episode passed!" << std::endl;
+    }
+
+    void reset_rollout() {
+        freq_ = torch::zeros({num_actions_});
+        have_prev_ = false;
         episode_states_.clear();
         episode_actions_.clear();
         episode_rewards_.clear();
@@ -430,7 +454,6 @@ private:
         episode_masks_.clear();
         model_->reset_memory();
         prev_action_ = torch::tensor({5}, torch::kLong);   // same start state as the first step of a rollout
-        std::cout << "Episode passed!" << std::endl;
     }
     // ---------- reward shaping ----------
     static constexpr float W_KILL = 1.0f, W_DEATH = -1.0f, W_HP = 1.0f,
@@ -519,7 +542,7 @@ private:
     // PPO hyper-parameters
     double lambda_ = 0.95, clip_eps_ = 0.2, ent_coef_ = 0.01, vf_coef_ = 0.5,
            max_grad_norm_ = 0.5, kl_stop_ = 0.05;
-    int ppo_epochs_ = 3;
+    int ppo_epochs_ = 3, min_train_steps_ = 64;
 
     std::string model_dir_, dataset_dir_;
 
