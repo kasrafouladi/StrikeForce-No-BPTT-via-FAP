@@ -23,8 +23,6 @@ SOFTWARE.
 
 */
 #include "../../gameplay.hpp"
-#include <ctime>
-#include <filesystem>
 
 namespace Environment::Field{
 	// 8, 15, [20, 21, 22, 23]
@@ -200,23 +198,6 @@ namespace Environment::Field{
 			log_file << "A_HP/T_ALIVE = " << 1.0 * A_HP / T_ALIVE << ", A_STAMINA/T_ALIVE = " << 1.0 * A_STAMINA / T_ALIVE
 			<< ", A_DAMAGE/T_ALIVE = " << 1.0 * A_DAMAGE / T_ALIVE << '\n';
 			log_file.close();
-			{   // one CSV row per battle (same numbers as the text block above) -> backup/battle_log.csv
-				const std::string csv = backup_path + "/battle_log.csv";
-				std::error_code ec;
-				bool need_header = !std::filesystem::exists(csv, ec) || std::filesystem::file_size(csv, ec) == 0;
-				std::ofstream bl(csv, std::ios::app);
-				if (bl.is_open()) {
-					if (need_header)
-						bl << "timestamp,episodes_done,kills,t_alive,a_hp,a_stamina,a_damage,avg_hp,avg_stamina,avg_damage\n";
-					std::time_t now = std::time(nullptr);
-					char ts[32] = {};
-					std::strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
-					int eps = hum[ind].agent ? hum[ind].agent->episodes_done() : 0;
-					bl << ts << ',' << eps << ',' << KILLS << ',' << T_ALIVE << ','
-					   << A_HP << ',' << A_STAMINA << ',' << A_DAMAGE << ','
-					   << 1.0 * A_HP / T_ALIVE << ',' << 1.0 * A_STAMINA / T_ALIVE << ',' << 1.0 * A_DAMAGE / T_ALIVE << '\n';
-				}
-			}
 			view_stats = false;
 		}
         return;

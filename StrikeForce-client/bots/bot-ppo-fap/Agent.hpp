@@ -28,68 +28,7 @@ SOFTWARE.
 
 #include "Modules.hpp"          // PlayerPolicyNet, ValueNet, TORCH_MODULE etc.
 
-#include <cmath>
-#include <ctime>
-#include <iomanip>
-#include <memory>
-#include <sstream>
-#include <system_error>
-
 const std::string bot_code = "bot-ppo-fap", backup_path = "bots/bot-ppo-fap/backup";
-
-// ----------------------------------------------------------------------
-//  classify_action: judges ONE action against the rules of the game.
-//    failure_type: -1 none, 0 wall collision, 1 adjacent enemy not shot, 2 flank enemy not turned to
-//    success_type: -1 none, 0 wall avoided, 1 adjacent enemy shot, 2 flank enemy turned to
-//  (this is exactly the logic that used to live inline in bc_inference, but it can now be
-//   asked about any action - e.g. the action that was REALLY executed after sampling)
-// ----------------------------------------------------------------------
-std::pair<int, int> classify_action(const torch::Tensor& state, int act) {
-    auto d = state.sizes();
-    int dx1[4] = {1, 0, -1, 0}, dy1[4] = {0, 1, 0, -1}, dx2[4] = {0, -1, 1, 0}, dy2[4] = {-1, 0, 0, 1};
-
-    int failure_type = -1; // -1: no failure, 0: wall collision, 1: adjacne enemies, 2: flank enemies
-    int success_type = -1;
-    bool not_failed = false;
-
-    for (int i = 0; i < 4; ++i) {
-        auto w = state[0][20 + i][d[2] / 2][d[3] / 2].item<double>();
-        for (int j = 0; j < 3; ++j)
-            if (state[0][8 + j][d[2] / 2 + dx1[i]][d[3] / 2 + dy1[i]].item<double>() != 0)
-                if (w != 0) {
-                    if (act == 1)
-                        failure_type = -1, success_type = 1, not_failed = true;
-                    if (act != 1 && !not_failed)
-                        failure_type = 1;
-                }
-    }
-
-    if (failure_type == -1)
-        for (int i = 0; i < 4; ++i) {
-            auto w = state[0][20 + i][d[2] / 2][d[3] / 2].item<double>();
-            for (int j = 0; j < 3; ++j)
-                if (state[0][8 + j][d[2] / 2 + dx1[i]][d[3] / 2 + dy1[i]].item<double>() != 0)
-                    if (!w) {
-                        if (act == 2)
-                            failure_type = -1, success_type = 2, not_failed = true;
-                        if (act != 2 && !not_failed)
-                            failure_type = 2;
-                    }
-        }
-
-    if (failure_type == -1) {
-        bool happened = false;
-        for (int i = 0; i < 4; ++i)
-            if (state[0][15][d[2] / 2 + dx2[i]][d[3] / 2 + dy2[i]].item<double>() == 0) {
-                if (act == 3 + i)
-                    failure_type = 0;
-                happened = true;
-            }
-        if (failure_type == -1 && happened && success_type == -1)
-            success_type = 0;
-    }
-    return {failure_type, success_type};
-}
 
 // MASK1:
 std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state,
@@ -101,9 +40,47 @@ std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state
 
     int dx1[4] = {1, 0, -1, 0}, dy1[4] = {0, 1, 0, -1}, dx2[4] = {0, -1, 1, 0}, dy2[4] = {-1, 0, 0, 1};
 
-    // statistics of the RAW network choice (kept for monitoring the network itself)
-    auto fs = classify_action(state, raw_argmax);
-    int failure_type = fs.first, success_type = fs.second;
+    int failure_type = -1; // -1: no failure, 0: wall collision, 1: adjacne enemies, 2: flank enemies
+    int success_type = -1;
+    int not_failed = false;
+
+    for (int i = 0; i < 4; ++i) {
+        auto w = state[0][20 + i][d[2] / 2][d[3] / 2].item<double>();
+        for (int j = 0; j < 3; ++j)
+            if (state[0][8 + j][d[2] / 2 + dx1[i]][d[3] / 2 + dy1[i]].item<double>() != 0)
+                if (w != 0) {
+                    if(raw_argmax == 1)
+                        failure_type = -1, success_type = 1, not_failed = true;
+                    if (raw_argmax != 1 && !not_failed)
+                        failure_type = 1;
+                }
+    }
+
+    if (failure_type == -1)
+        for (int i = 0; i < 4; ++i) {
+           auto w = state[0][20 + i][d[2] / 2][d[3] / 2].item<double>();
+            for (int j = 0; j < 3; ++j)
+                if (state[0][8 + j][d[2] / 2 + dx1[i]][d[3] / 2 + dy1[i]].item<double>() != 0)
+                    if (!w) {
+                        if(raw_argmax == 2)
+                            failure_type = -1, success_type = 2, not_failed = true;
+                        if (raw_argmax != 2 && !not_failed)
+                            failure_type = 2;
+                    }
+        }
+
+    
+    if (failure_type == -1) {
+        bool happened = false;
+        for (int i = 0; i < 4; ++i)
+            if (state[0][15][d[2] / 2 + dx2[i]][d[3] / 2 + dy2[i]].item<double>() == 0){
+                if(raw_argmax == 3 + i)
+                    failure_type = 0;
+                happened = true;
+            }
+        if (failure_type == -1 && happened && success_type == -1)
+            success_type = 0;
+    }
 
     probs[0][0] *= 0;
     probs[0][1] *= 0; // this line is optional (trade off consistancy vs kill-rate) [1]
@@ -128,9 +105,7 @@ std::tuple<int, int, int> bc_inference(torch::Tensor logits, torch::Tensor state
         for (int i = 0; i < 4; ++i)
             mask_out[3 + i] = (state[0][15][d[2] / 2 + dx2[i]][d[3] / 2 + dy2[i]].item<double>() == 0) ? 0.f : 1.f;
     }
-    float psum = probs.sum().item<float>();
-    if (psum > 0.f)                                // every action masked -> keep raw probabilities (no 0/0 = NaN)
-        probs = probs / psum;
+    probs = probs / probs.sum();
     return {probs.argmax().item<int>(), failure_type, success_type};
 }
 
@@ -157,11 +132,11 @@ public:
                     torch::load(model_, model_dir_ + "/model.pt");
                 if (std::filesystem::exists(model_dir_ + "/value.pt"))
                     torch::load(value_, model_dir_ + "/value.pt");
+                 log_file_.open(model_dir_ + "/agent_log.log", std::ios::app);
             } else {
                 std::filesystem::create_directories(model_dir_);
+                log_file_.open(model_dir_ + "/agent_log.log", std::ios::app);
             }
-            log_file_.open(model_dir_ + "/agent_log.log", std::ios::app);
-            load_progress();      // episode counter / total steps survive restarts (read from training_log.csv)
         }
 
         model_->to(torch::kCPU);
@@ -173,10 +148,8 @@ public:
         optimizer_ = std::make_unique<torch::optim::AdamW>(
         params, torch::optim::AdamWOptions(1e-3).weight_decay(1e-4));
         
-        if (!model_dir_.empty() && std::filesystem::exists(model_dir_ + "/optimizer.pt")) {
-            try { torch::load(*optimizer_, model_dir_ + "/optimizer.pt"); }
-            catch (const std::exception& e) { log(std::string("[WARN] optimizer.pt could not be loaded, starting fresh: ") + e.what()); }
-        }
+        if (!model_dir_.empty() && std::filesystem::exists(model_dir_ + "/optimizer.pt"))
+            torch::load(*optimizer_, model_dir_ + "/optimizer.pt");
         
         log("=========\nAgent parameters: " + std::to_string(param_count()));
         
@@ -186,15 +159,13 @@ public:
             " gae_lambda=" + std::to_string(lambda_) + " ent_coef=" + std::to_string(ent_coef_) +
             " max_grad_norm=" + std::to_string(max_grad_norm_));
         log("Model path     : " + model_dir_ + "/model.pt");
+        log("Dataset dir    : " + dataset_dir_);
         log("Next episode   : " + std::to_string(episode_count_));
         
         // always eval – no training gradients needed
-        {
-            torch::NoGradGuard no_grad;
-            auto dummy = torch::zeros({1, num_channels_, grid_size_, grid_size_});
-            model_->forward(dummy, prev_action_);
-            model_->reset_memory();
-        }
+        auto dummy = torch::zeros({1, num_channels_, grid_size_, grid_size_});
+        model_->forward(dummy, prev_action_);
+        model_->reset_memory();
         
         freq_ = torch::zeros({num_actions_});
     }
@@ -221,23 +192,15 @@ public:
     // ---------------------------------------------------------------
     int predict(const std::vector<float>& obs) {
         auto state = torch::tensor(obs, torch::kFloat32).view({1, num_channels_, grid_size_, grid_size_});
-        if (training_) {
-            // a previous predict() that never received its update() would shift states against actions: drop it
-            if (episode_states_.size() > episode_actions_.size()) {
-                episode_states_.pop_back();
-                episode_prev_.pop_back();
-            }
-            if (have_prev_ && !episode_rewards_.empty()) {
-                episode_rewards_.back() = shaped_reward(prev_state_, state);
-                episode_dones_.back() = (cell(state, 18, 15, 15) <= 0);      // player died on this transition
-            }
-            // Store state (and the action that preceded it) for the rollout replay
-            episode_states_.push_back(state.clone());
-            episode_prev_.push_back((int)prev_action_.item<int64_t>());
+        if (training_ && have_prev_ && !episode_rewards_.empty()) {
+            episode_rewards_.back() = shaped_reward(prev_state_, state);
+            episode_dones_.back() = (cell(state, 18, 15, 15) <= 0);      // player died on this transition
         }
 
-        int action = 0, failure_type = -1, success_type = -1;
-        int exec_fail = -1, exec_succ = -1;
+        // Store state for the rollout
+        if (training_)
+            episode_states_.push_back(state.clone());
+
         {
             torch::NoGradGuard no_grad;
             auto out = model_->forward(state, prev_action_);
@@ -246,7 +209,7 @@ public:
             float mk[7] = {1, 1, 1, 1, 1, 1, 1};
             bool forced = false;
             auto res = bc_inference(logits, state, mk, &forced);
-            action = std::get<0>(res); failure_type = std::get<1>(res); success_type = std::get<2>(res);
+            int action = std::get<0>(res), failure_type = std::get<1>(res), success_type = std::get<2>(res);
 
             if (training_) {
                 float ms = 0;
@@ -263,31 +226,21 @@ public:
                 last_forced_ = forced;
                 last_pick_ = action;
                 last_value_ = value_->forward(out[2], out[3]).back().item<float>();
-                // reward shaping must judge the action that is REALLY executed, not the greedy one
-                auto ex = classify_action(state, action);
-                exec_fail = ex.first; exec_succ = ex.second;
-            } else {
-                exec_fail = failure_type; exec_succ = success_type;
             }
-        }
 
-        // monitoring statistics of the raw network choice
-        if (failure_type != -1) {
-            ++failures[failure_type], ++overalls_failures;
-            if (training_) ++roll_fail_[failure_type];
-        }
-        if (success_type != -1) {
-            ++success[success_type], ++overalls_success;
-            if (training_) ++roll_succ_[success_type];
-        }
-        ++total_actions;
-        if (training_ && total_actions % 100 == 0)
-            log("steps=" + std::to_string(total_actions) + " | rollout " + std::to_string(episode_actions_.size()) + "/" + std::to_string(T_));
+            if (failure_type != -1)
+                ++failures[failure_type], ++overalls_failures;
+            if (success_type != -1)
+                ++success[success_type], ++overalls_success;
+            ++total_actions;
+            if (training_ && total_actions % 100 == 0)
+                log("steps=" + std::to_string(total_actions) + " | rollout " + std::to_string(episode_actions_.size()) + "/" + std::to_string(T_));
 
-        prev_state_ = state.clone(); have_prev_ = true;
-        prev_fail_ = exec_fail; prev_succ_ = exec_succ; prev_pick_ = action;
+            prev_state_ = state.clone(); have_prev_ = true;
+            prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
 
-        return action;
+            return action;
+        }
     }
 
     // ---------------------------------------------------------------
@@ -301,11 +254,9 @@ public:
         // Update RNN state for next step (always needed)
         prev_action_ = torch::tensor({action}, torch::kLong);
 
-        if (training_) {
-            // exactly one predict() must precede every recorded update(); otherwise there is nothing consistent to learn from
-            if (episode_states_.size() != episode_actions_.size() + 1) return;
+        freq_[action] += 1;
 
-            freq_[action] += 1;
+        if (training_) {
             episode_rewards_.push_back(0); // RewardShaping is needed
             episode_dones_.push_back(false);
             episode_actions_.push_back(action);
@@ -332,8 +283,6 @@ public:
 
     bool in_training() { return training_; }
 
-    int episodes_done() const { return episode_count_; }
-
     // called by the environment when the battle is over: learn from the (shorter) rollout
     void end_episode() {
         if (!training_ || episode_actions_.empty()) return;
@@ -347,91 +296,9 @@ public:
     }
 
 private:
-    // ---------------------------------------------------------------
-    //  small helpers
-    // ---------------------------------------------------------------
-    static double to_double(double v) { return v; }
-    static double to_double(const torch::Tensor& t) { return t.item<double>(); }
-
-    static std::string now_str() {
-        std::time_t t = std::time(nullptr);
-        char buf[32] = {};
-        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", std::localtime(&t));
-        return buf;
-    }
-
-    static bool file_has_content(const std::string& p) {
-        std::error_code ec;
-        return fs::exists(p, ec) && fs::file_size(p, ec) > 0;
-    }
-
-    // appends one CSV row; writes the header first when the file is new/empty
-    void append_csv(const std::string& name, const std::string& header, const std::string& row) {
-        if (model_dir_.empty()) return;
-        const std::string path = model_dir_ + "/" + name;
-        const bool need_header = !file_has_content(path);
-        std::ofstream f(path, std::ios::app);
-        if (!f.is_open()) return;
-        if (need_header) f << header << '\n';
-        f << row << '\n';
-        f.flush();
-    }
-
-    // restores episode_count_ / train_steps_total_ from the last row of training_log.csv
-    void load_progress() {
-        std::ifstream f(model_dir_ + "/training_log.csv");
-        if (!f.is_open()) return;
-        std::string line, header, last;
-        if (!std::getline(f, header)) return;
-        while (std::getline(f, line)) if (!line.empty()) last = line;
-        if (last.empty()) return;
-        auto split = [](const std::string& s) {
-            std::vector<std::string> v; std::stringstream ss(s); std::string tok;
-            while (std::getline(ss, tok, ',')) v.push_back(tok);
-            return v;
-        };
-        auto h = split(header), l = split(last);
-        for (size_t i = 0; i < h.size() && i < l.size(); ++i) {
-            try {
-                if (h[i] == "episode") episode_count_ = std::stoi(l[i]) + 1;
-                if (h[i] == "total_steps") train_steps_total_ = std::stoll(l[i]);
-            } catch (...) {}
-        }
-    }
-
-    // model/value/optimizer are written to *.tmp first and then renamed, so a crash cannot leave a half-written checkpoint
-    void save_checkpoint() {
-        try {
-            const std::string names[3] = {"model.pt", "value.pt", "optimizer.pt"};
-            torch::save(model_,      model_dir_ + "/model.pt.tmp");
-            torch::save(value_,      model_dir_ + "/value.pt.tmp");
-            torch::save(*optimizer_, model_dir_ + "/optimizer.pt.tmp");
-            for (const auto& nm : names) {
-                std::error_code ec;
-                fs::rename(model_dir_ + "/" + nm + ".tmp", model_dir_ + "/" + nm, ec);
-                if (ec) {
-                    fs::copy_file(model_dir_ + "/" + nm + ".tmp", model_dir_ + "/" + nm,
-                                  fs::copy_options::overwrite_existing, ec);
-                    if (ec) log("[WARN] could not replace " + nm + ": " + ec.message());
-                }
-            }
-        } catch (const std::exception& e) {
-            log(std::string("[WARN] checkpoint save failed: ") + e.what());
-        }
-    }
-
     void train(bool terminal) {
-        const auto t_start = std::chrono::steady_clock::now();
         const int64_t H = PlayerPolicyNetImpl::PRED_HEADS;
         const int64_t n = (int64_t)episode_actions_.size();
-        if ((int64_t)episode_states_.size() < n || (int64_t)episode_prev_.size() < n || n < 2) {
-            log("[WARN] inconsistent rollout buffers (states=" + std::to_string(episode_states_.size()) +
-                ", actions=" + std::to_string(n) + "): rollout dropped");
-            reset_rollout();
-            return;
-        }
-        int deaths = 0;
-        for (int64_t t = 0; t < n; ++t) deaths += episode_dones_[t] ? 1 : 0;   // before the terminal flag is set
         if (terminal) episode_dones_[n - 1] = true;          // the battle is over after the last action
         // full rollout: last step has no reward yet, it only bootstraps; finished battle: every step counts
         const int64_t N = terminal ? n : n - 1;
@@ -447,25 +314,6 @@ private:
             adv[t] = gae;
             ret[t] = gae + episode_values_[t];
         }
-
-        // ---- rollout statistics (before advantage normalisation) ----
-        double sum_r = 0, r_min = 1e30, r_max = -1e30, mean_v = 0, mean_ret = 0, adv_m = 0, adv_s = 0;
-        for (int64_t t = 0; t < N; ++t) {
-            sum_r += episode_rewards_[t];
-            r_min = std::min(r_min, episode_rewards_[t]); r_max = std::max(r_max, episode_rewards_[t]);
-            mean_v += episode_values_[t]; mean_ret += ret[t]; adv_m += adv[t];
-        }
-        mean_v /= N; mean_ret /= N; adv_m /= N;
-        double var_ret = 0, var_res = 0;
-        for (int64_t t = 0; t < N; ++t) {
-            adv_s += (adv[t] - adv_m) * (adv[t] - adv_m);
-            var_ret += (ret[t] - mean_ret) * (ret[t] - mean_ret);
-            double res = ret[t] - episode_values_[t], res_m = mean_ret - mean_v;
-            var_res += (res - res_m) * (res - res_m);
-        }
-        adv_s = std::sqrt(adv_s / std::max<int64_t>(1, N - 1));
-        const double explained_var = var_ret > 1e-12 ? 1.0 - var_res / var_ret : 0.0;
-
         // advantage normalisation over the steps that really carry a policy gradient
         double am = 0, av = 0; int64_t cnt = 0;
         for (int64_t t = 0; t < N; ++t) if (!episode_forced_[t]) am += adv[t], ++cnt;
@@ -483,24 +331,23 @@ private:
         for (auto& p : model_->parameters()) all_params.push_back(p);
         for (auto& p : value_->parameters()) all_params.push_back(p);
 
-        double st_loss = 0, st_pl = 0, st_vl = 0, st_ent = 0, st_kl = 0, st_clip = 0, st_gn = 0;
-        int epochs_run = 0, nonfinite = 0;
+        double st_loss = 0, st_pl = 0, st_vl = 0, st_ent = 0, st_kl = 0, st_clip = 0;
+        int epochs_run = 0;
 
         for (int ep = 0; ep < ppo_epochs_; ++ep) {
             model_->reset_memory();
             optimizer_->zero_grad();
+            auto prev_action = torch::tensor({5}, torch::kLong);
 
             double e_loss = 0, e_pl = 0, e_vl = 0, e_ent = 0, e_kl = 0, e_clip = 0;
             int64_t n_pol = 0;
 
             for (int64_t t = 0; t < N; ++t) {
-                // same previous action that the network saw while collecting the rollout
-                auto prev_action = torch::tensor({episode_prev_[t]}, torch::kLong);
                 auto out    = model_->forward(episode_states_[t], prev_action);
                 auto logits = out[1];
 
                 auto values = value_->forward(out[2], out[3]);
-                auto V      = values.back().squeeze();
+                auto V      = values.back().view({});
                 auto ret_t  = torch::tensor((float)ret[t], torch::kFloat32);
 
                 torch::Tensor policy_loss = torch::zeros({});
@@ -531,7 +378,7 @@ private:
                         int64_t ti = t + i;
                         double w = std::pow(gamma_fap_, (double)i) / sum;
 
-                        auto Vi    = values[i].squeeze();
+                        auto Vi    = values[i].view({});
                         auto ret_i = torch::tensor((float)ret[ti], torch::kFloat32);
                         value_loss = value_loss + (float)w * (Vi - ret_i).pow(2);
 
@@ -546,47 +393,32 @@ private:
                 loss.backward();
                 e_loss += loss.item<double>();
                 e_vl   += value_loss.item<double>();
+
+                prev_action = torch::tensor({episode_actions_[t]}, torch::kLong);
             }
 
             for (auto& p : all_params)
                 if (p.grad().defined()) p.grad().mul_(1.0 / N);
-            const double gn = to_double(torch::nn::utils::clip_grad_norm_(all_params, max_grad_norm_));
+            torch::nn::utils::clip_grad_norm_(all_params, max_grad_norm_);
+            optimizer_->step();
+            ++epochs_run;
 
             double dn = (double)std::max<int64_t>(1, n_pol);
             st_loss = e_loss / N; st_vl = e_vl / N;
-            st_pl = e_pl / dn; st_ent = e_ent / dn; st_kl = e_kl / dn; st_clip = e_clip / dn; st_gn = gn;
-
-            const bool finite  = std::isfinite(gn) && std::isfinite(e_loss);
-            const bool kl_stop = (ep > 0 && st_kl > kl_stop_);   // policy already moved far enough: do NOT take this step
-            bool stepped = false;
-            if (finite && !kl_stop) {
-                optimizer_->step();
-                stepped = true;
-                ++epochs_run;
-            } else if (!finite) {
-                optimizer_->zero_grad();
-                ++nonfinite;
-            }
-
-            {   // ---- one row per PPO epoch ----
-                std::ostringstream row;
-                row << std::setprecision(8)
-                    << now_str() << ',' << episode_count_ << ',' << ep << ',' << (stepped ? 1 : 0) << ','
-                    << st_loss << ',' << st_pl << ',' << st_vl << ',' << st_ent << ',' << st_kl << ','
-                    << st_clip << ',' << st_gn;
-                append_csv("epoch_log.csv",
-                           "timestamp,episode,ppo_epoch,stepped,loss,policy_loss,value_loss,entropy,approx_kl,clipfrac,grad_norm",
-                           row.str());
-            }
-            if (!finite || kl_stop) break;
+            st_pl = e_pl / dn; st_ent = e_ent / dn; st_kl = e_kl / dn; st_clip = e_clip / dn;
+            if (st_kl > kl_stop_) break;          // policy already moved far enough from the behaviour policy
         }
 
-        save_checkpoint();
+        // save checkpoint
+        try {
+            torch::save(model_,     model_dir_ + "/model.pt");
+            torch::save(value_,     model_dir_ + "/value.pt");
+            torch::save(*optimizer_, model_dir_ + "/optimizer.pt");
+        } catch (...) {}
 
-        const double mean_r = sum_r / N;
-        const int64_t forced_cnt = N - cnt;
-        train_steps_total_ += n;
-        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        double mean_r = 0;
+        for (int64_t t = 0; t < N; ++t) mean_r += episode_rewards_[t];
+        mean_r /= N;
 
         log("Episode " + std::to_string(episode_count_) +
             " | steps=" + std::to_string(n) + (terminal ? " (battle end)" : "") +
@@ -597,42 +429,12 @@ private:
             " | entropy=" + std::to_string(st_ent) +
             " | kl=" + std::to_string(st_kl) +
             " | clipfrac=" + std::to_string(st_clip) +
-            " | grad_norm=" + std::to_string(st_gn) +
             " | mean_reward=" + std::to_string(mean_r) +
-            " | expl_var=" + std::to_string(explained_var) +
-            " | forced=" + std::to_string(forced_cnt) +
-            (nonfinite ? " | NON-FINITE epochs=" + std::to_string(nonfinite) : std::string()));
-
-        auto fr = freq_ / (double)n;
-
-        {   // ---- one row per rollout / episode ----
-            std::ostringstream row;
-            row << std::setprecision(8)
-                << now_str() << ',' << episode_count_ << ',' << train_steps_total_ << ',' << n << ','
-                << (terminal ? 1 : 0) << ',' << epochs_run << ','
-                << st_loss << ',' << st_pl << ',' << st_vl << ',' << st_ent << ',' << st_kl << ',' << st_clip << ','
-                << mean_r << ',' << sum_r << ',' << r_min << ',' << r_max << ','
-                << deaths << ',' << forced_cnt << ',' << (double)forced_cnt / N << ','
-                << mean_v << ',' << mean_ret << ',' << explained_var << ',' << adv_m << ',' << adv_s << ','
-                << st_gn << ',' << nonfinite << ','
-                << roll_fail_[0] << ',' << roll_fail_[1] << ',' << roll_fail_[2] << ','
-                << roll_succ_[0] << ',' << roll_succ_[1] << ',' << roll_succ_[2];
-            for (int k = 0; k < num_actions_; ++k) row << ',' << fr[k].item<float>();
-            row << ',' << secs;
-            append_csv("training_log.csv",
-                       "timestamp,episode,total_steps,rollout_steps,terminal,ppo_epochs_run,"
-                       "loss,policy_loss,value_loss,entropy,approx_kl,clipfrac,"
-                       "mean_reward,sum_reward,reward_min,reward_max,"
-                       "deaths,forced_steps,forced_frac,"
-                       "mean_value,mean_return,explained_var,adv_mean_raw,adv_std_raw,"
-                       "grad_norm,nonfinite_epochs,"
-                       "fail_wall,fail_adjacent,fail_flank,succ_wall,succ_adjacent,succ_flank,"
-                       "freq_0,freq_1,freq_2,freq_3,freq_4,freq_5,freq_6,duration_sec",
-                       row.str());
-        }
+            " | forced=" + std::to_string(N - cnt));
 
         log("Episode metadata:\nfrequency:");
-        log(fr);
+        log(freq_ / (double)n);
+        freq_ = torch::zeros({num_actions_});
 
         episode_count_++;
         reset_rollout();
@@ -643,7 +445,6 @@ private:
         freq_ = torch::zeros({num_actions_});
         have_prev_ = false;
         episode_states_.clear();
-        episode_prev_.clear();
         episode_actions_.clear();
         episode_rewards_.clear();
         episode_dones_.clear();
@@ -651,7 +452,6 @@ private:
         episode_values_.clear();
         episode_forced_.clear();
         episode_masks_.clear();
-        for (int k = 0; k < 3; ++k) roll_fail_[k] = roll_succ_[k] = 0;
         model_->reset_memory();
         prev_action_ = torch::tensor({5}, torch::kLong);   // same start state as the first step of a rollout
     }
@@ -737,7 +537,6 @@ private:
 
     int failures[3] = {}, overalls_failures = 0, total_actions = 0;
     int success[3] = {}, overalls_success = 0;
-    int roll_fail_[3] = {}, roll_succ_[3] = {};      // same counters, but per rollout (go to training_log.csv)
 
     double gamma_ = 0.9, gamma_fap_ = 0.9;
     // PPO hyper-parameters
@@ -745,7 +544,7 @@ private:
            max_grad_norm_ = 0.5, kl_stop_ = 0.05;
     int ppo_epochs_ = 3, min_train_steps_ = 64;
 
-    std::string model_dir_;
+    std::string model_dir_, dataset_dir_;
 
     PlayerPolicyNet model_{nullptr};
     ValueNet value_{nullptr};
@@ -754,7 +553,6 @@ private:
 
     torch::Tensor prev_action_, freq_;
     std::vector<torch::Tensor> episode_states_;   // raw observations [1,C,H,W] each step
-    std::vector<int> episode_prev_;               // action that preceded each stored observation
     std::vector<double> episode_rewards_;
     std::vector<int> episode_actions_;
     // PPO rollout data (one entry per step, filled in predict()/update())
@@ -767,6 +565,6 @@ private:
     int last_pick_ = 0;
 
     int episode_count_ = 0;
-    long long train_steps_total_ = 0;
     std::ofstream log_file_;
 };
+
