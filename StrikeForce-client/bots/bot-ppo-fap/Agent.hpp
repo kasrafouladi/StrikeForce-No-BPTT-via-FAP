@@ -27,6 +27,9 @@ SOFTWARE.
 // Add -lws2_32 on Windows
 
 #include "Modules.hpp"          // PlayerPolicyNet, ValueNet, TORCH_MODULE etc.
+#include <sstream>
+#include <iomanip>
+#include <ctime>
 
 const std::string bot_code = "bot-ppo-fap", backup_path = "bots/bot-ppo-fap/backup";
 
@@ -210,6 +213,7 @@ public:
             bool forced = false;
             auto res = bc_inference(logits, state, mk, &forced);
             int action = std::get<0>(res), failure_type = std::get<1>(res), success_type = std::get<2>(res);
+            int exec_fail = failure_type, exec_succ = success_type;
 
             if (training_) {
                 float ms = 0;
@@ -226,6 +230,12 @@ public:
                 last_forced_ = forced;
                 last_pick_ = action;
                 last_value_ = value_->forward(out[2], out[3]).back().item<float>();
+                auto onehot = torch::full({1, 7}, -1e9f);
+                onehot[0][action] = 0.f;
+                // Evaluate the action using the behavior cloning inference     
+                auto ex = bc_inference(onehot, state);
+                exec_fail = std::get<1>(ex); exec_succ = std::get<2>(ex);
+
             }
 
             if (failure_type != -1)
@@ -237,7 +247,7 @@ public:
                 log("steps=" + std::to_string(total_actions) + " | rollout " + std::to_string(episode_actions_.size()) + "/" + std::to_string(T_));
 
             prev_state_ = state.clone(); have_prev_ = true;
-            prev_fail_ = failure_type; prev_succ_ = success_type; prev_pick_ = action;
+            prev_fail_ = exec_fail; prev_succ_ = exec_succ; prev_pick_ = action;
 
             return action;
         }
@@ -296,6 +306,16 @@ public:
     }
 
 private:
+    void append_csv(const std::string& name, const std::string& header, const std::string& row) {
+    const std::string path = model_dir_ + "/" + name;
+    std::error_code ec;
+    bool need = !fs::exists(path, ec) || fs::file_size(path, ec) == 0;
+    std::ofstream f(path, std::ios::app);
+    if (!f.is_open()) return;
+    if (need) f << header << '\n';
+    f << row << '\n';
+    }
+
     void train(bool terminal) {
         const int64_t H = PlayerPolicyNetImpl::PRED_HEADS;
         const int64_t n = (int64_t)episode_actions_.size();
@@ -347,7 +367,7 @@ private:
                 auto logits = out[1];
 
                 auto values = value_->forward(out[2], out[3]);
-                auto V      = values.back().view({});
+                auto V      = values.back().squeeze();
                 auto ret_t  = torch::tensor((float)ret[t], torch::kFloat32);
 
                 torch::Tensor policy_loss = torch::zeros({});
@@ -378,7 +398,7 @@ private:
                         int64_t ti = t + i;
                         double w = std::pow(gamma_fap_, (double)i) / sum;
 
-                        auto Vi    = values[i].view({});
+                        auto Vi    = values[i].squeeze();
                         auto ret_i = torch::tensor((float)ret[ti], torch::kFloat32);
                         value_loss = value_loss + (float)w * (Vi - ret_i).pow(2);
 
@@ -406,6 +426,11 @@ private:
             double dn = (double)std::max<int64_t>(1, n_pol);
             st_loss = e_loss / N; st_vl = e_vl / N;
             st_pl = e_pl / dn; st_ent = e_ent / dn; st_kl = e_kl / dn; st_clip = e_clip / dn;
+
+            { std::ostringstream r; r << std::setprecision(8) << episode_count_ << ',' << ep << ','
+            << st_loss << ',' << st_pl << ',' << st_vl << ',' << st_ent << ',' << st_kl << ',' << st_clip;
+            append_csv("epoch_log.csv", "episode,ppo_epoch,loss,policy,value,entropy,kl,clipfrac", r.str()); }
+
             if (st_kl > kl_stop_) break;          // policy already moved far enough from the behaviour policy
         }
 
@@ -414,11 +439,17 @@ private:
             torch::save(model_,     model_dir_ + "/model.pt");
             torch::save(value_,     model_dir_ + "/value.pt");
             torch::save(*optimizer_, model_dir_ + "/optimizer.pt");
-        } catch (...) {}
+        } catch (const std::exception& e) { log(std::string("save failed: ") + e.what()); }
 
         double mean_r = 0;
         for (int64_t t = 0; t < N; ++t) mean_r += episode_rewards_[t];
         mean_r /= N;
+        { std::ostringstream r; r << std::setprecision(8) << episode_count_ << ',' << n << ',' << (terminal?1:0) << ','
+            << epochs_run << ',' << st_loss << ',' << st_pl << ',' << st_vl << ',' << st_ent << ','
+            << st_kl << ',' << st_clip << ',' << mean_r << ',' << (N - cnt);
+             append_csv("training_log.csv","episode,steps,terminal,ppo_epochs_run,loss,policy,value,entropy,kl,clipfrac,mean_reward,forced", r.str()); 
+        }
+
 
         log("Episode " + std::to_string(episode_count_) +
             " | steps=" + std::to_string(n) + (terminal ? " (battle end)" : "") +
